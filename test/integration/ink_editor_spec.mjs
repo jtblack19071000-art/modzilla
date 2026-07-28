@@ -31,6 +31,7 @@ import {
   kbUndo,
   loadAndWait,
   moveEditor,
+  pinch,
   scrollIntoView,
   selectEditor,
   selectEditors,
@@ -1419,22 +1420,6 @@ describe("Pinch to resize a drawing", () => {
     await closePages(pages);
   });
 
-  // Spread two fingers apart, centered on the editor.
-  async function pinchOut(page, selector) {
-    const { x, y, width, height } = await getRect(page, selector);
-    const centerX = x + width / 2;
-    const centerY = y + height / 2;
-    const finger0 = await page.touchscreen.touchStart(centerX - 25, centerY);
-    const finger1 = await page.touchscreen.touchStart(centerX + 25, centerY);
-    for (let i = 1; i <= 12; i++) {
-      const gap = 25 + i * 12;
-      await finger0.move(centerX - gap, centerY);
-      await finger1.move(centerX + gap, centerY);
-    }
-    await finger0.end();
-    await finger1.end();
-  }
-
   it("must keep resizing a drawing which came back with an undo", async () => {
     await Promise.all(
       pages.map(async ([browserName, page]) => {
@@ -1462,11 +1447,20 @@ describe("Pinch to resize a drawing", () => {
         await page.waitForSelector(editorSelector);
         await selectEditor(page, editorSelector);
 
-        const { width: before } = await getRect(page, editorSelector);
-        await pinchOut(page, editorSelector);
+        const before = await getRect(page, editorSelector);
+        // Spread two fingers apart, centered on the editor.
+        await pinch(
+          page,
+          before.x + before.width / 2,
+          before.y + before.height / 2,
+          25,
+          169
+        );
         const { width: after } = await getRect(page, editorSelector);
 
-        expect(after).withContext(`In ${browserName}`).toBeGreaterThan(before);
+        expect(after)
+          .withContext(`In ${browserName}`)
+          .toBeGreaterThan(before.width);
       })
     );
   });
