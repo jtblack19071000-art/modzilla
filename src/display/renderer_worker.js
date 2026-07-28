@@ -30,10 +30,10 @@ import { PDFObjects } from "./pdf_objects.js";
 import { WorkerFilterFactory } from "./filter_factory.js";
 
 class RendererMessageHandler {
-  // Holds references to `OffscreenCanvas` instances transferred from the
-  // main thread. This is used to preserve the placeholder `<canvas>` bitmap
-  // across page cleanup (e.g. during scrolling/idle cleanup in the viewer).
-  static #canvasMap = new Map();
+  // Holds the `OffscreenCanvas` for each transferred placeholder `<canvas>`,
+  // keyed by main-thread canvas id, so that re-renders can reuse it and the
+  // placeholder keeps its bitmap across `cleanupPage`.
+  static #offscreenCanvases = new Map();
 
   static #cleanedPages = new Set();
 
@@ -106,7 +106,7 @@ class RendererMessageHandler {
     this.#renderTaskStates.delete(renderTaskId);
   }
 
-  static #cleanupPage(pageIndex, keepCanvas = false) {
+  static #cleanupPage(pageIndex) {
     this.#cleanedPages.add(pageIndex);
     this.#objsMap.get(pageIndex)?.clear();
     this.#objsMap.delete(pageIndex);
@@ -114,9 +114,6 @@ class RendererMessageHandler {
       if (renderTaskState.pageIndex === pageIndex) {
         this.#cleanupRenderTask(renderTaskId);
       }
-    }
-    if (!keepCanvas) {
-      this.#canvasMap.delete(pageIndex);
     }
   }
 
@@ -230,8 +227,8 @@ class RendererMessageHandler {
 
     this.#setupObjectHandler(handler);
 
-    handler.on("cleanupPage", ({ pageIndex, keepCanvas }) => {
-      this.#cleanupPage(pageIndex, keepCanvas);
+    handler.on("cleanupPage", ({ pageIndex }) => {
+      this.#cleanupPage(pageIndex);
     });
 
     handler.on("restorePage", ({ pageIndex }) => {
@@ -252,9 +249,13 @@ class RendererMessageHandler {
       this.#cleanupRenderTask(renderTaskId);
     });
 
+    handler.on("ReleaseCanvas", ({ canvasId }) => {
+      this.#offscreenCanvases.delete(canvasId);
+    });
+
     handler.on("InitializeGraphics", async data => {
       const {
-        canvas,
+        canvasId,
         pageIndex,
         renderTaskId,
         enableHWA = false,
@@ -267,6 +268,18 @@ class RendererMessageHandler {
         recordOperations = false,
         recordImages = false,
       } = data;
+      let canvas = data.canvas;
+      if (canvas) {
+        this.#offscreenCanvases.set(canvasId, canvas);
+      } else {
+        canvas = this.#offscreenCanvases.get(canvasId);
+        if (!canvas) {
+          throw new Error(
+            "InitializeGraphics - the canvas was already released and " +
+              "cannot be reused."
+          );
+        }
+      }
       const renderTaskState = {
         pageIndex,
         gfx: null,
@@ -297,6 +310,10 @@ class RendererMessageHandler {
         alpha: false,
         willReadFrequently: !enableHWA,
       });
+      if (!data.canvas) {
+        // In case of a reused canvas reset the context.
+        ctx.reset();
+      }
       const canvasFactory = new OffscreenCanvasFactory({ enableHWA });
       const filterFactory = new WorkerFilterFactory();
       const annotationCanvases = annotationCanvasMap ? new Map() : null;
@@ -338,11 +355,6 @@ class RendererMessageHandler {
         transparency,
         background,
       });
-
-      // Keep a strong reference to the OffscreenCanvas so the placeholder
-      // `<canvas>` can continue to display the last rendered output after
-      // `cleanupPage` (when `keepCanvas` is true).
-      this.#canvasMap.set(pageIndex, canvas);
 
       renderTaskState.gfx = gfx;
     });

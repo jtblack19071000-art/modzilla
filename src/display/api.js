@@ -1350,8 +1350,6 @@ class PDFDocumentProxy {
  * Proxy to a `PDFPage` in the worker thread.
  */
 class PDFPageProxy {
-  #keepRendererCanvas = false;
-
   #pendingCleanup = false;
 
   #pagesMapper = null;
@@ -1860,13 +1858,10 @@ class PDFPageProxy {
    *
    * @param {boolean} [resetStats] - Reset page stats, if enabled.
    *   The default value is `false`.
-   * @param {boolean} [keepRendererCanvas] - When true, keeps the
-   *   OffscreenCanvas reference alive in the renderer worker.
    * @returns {boolean} Indicates if clean-up was successfully run.
    */
-  cleanup(resetStats = false, keepRendererCanvas = false) {
+  cleanup(resetStats = false) {
     this.#pendingCleanup = true;
-    this.#keepRendererCanvas = keepRendererCanvas;
     const success = this.#tryCleanup();
 
     if (resetStats && success) {
@@ -1892,9 +1887,7 @@ class PDFPageProxy {
     this.objs.clear();
     this._transport.rendererHandler?.send("cleanupPage", {
       pageIndex: this._pageIndex,
-      keepCanvas: this.#keepRendererCanvas,
     });
-    this.#keepRendererCanvas = false;
     this.#pendingCleanup = false;
     return true;
   }
@@ -3408,9 +3401,7 @@ class WorkerTransport {
     await this.messageHandler.sendWithPromise("Cleanup", null);
 
     for (const page of this.#pageCache.values()) {
-      // Keep the OffscreenCanvas reference alive in the renderer worker
-      // during idle cleanup.
-      const cleanupSuccessful = page.cleanup(false, !!this.rendererHandler);
+      const cleanupSuccessful = page.cleanup();
 
       if (!cleanupSuccessful) {
         throw new Error(
@@ -3536,6 +3527,14 @@ class InternalRenderTask {
   #rAF = null;
 
   static #canvasInUse = new WeakSet();
+
+  // Since `transferControlToOffscreen()` can only be called once per canvas
+  // we need to keep a track of Maps already transferred canvases to their
+  // worker-side OffscreenCanvas ids, in case they are used in multiple render
+  // tasks.
+  static #transferredCanvases = new WeakMap();
+
+  static #canvasId = 0;
 
   static #renderTaskId = 0;
 
@@ -3721,6 +3720,22 @@ class InternalRenderTask {
       !this.pageColors &&
       !this._recordForDebugger;
 
+    const transferredEntry = InternalRenderTask.#transferredCanvases.get(
+      this._canvas
+    );
+    if (
+      transferredEntry &&
+      (!useWorkerRendering ||
+        transferredEntry.rendererWorker !== this._rendererWorker)
+    ) {
+      // The canvas is only a placeholder now, hence it can only be
+      // re-rendered by the renderer worker owning its OffscreenCanvas.
+      throw new Error(
+        "Cannot re-render a canvas whose control was transferred to a " +
+          "renderer worker, without using that same worker."
+      );
+    }
+
     if (!useWorkerRendering && this._rendererWorker) {
       // Only warn when a renderer worker is actually available, but cannot be
       // used for this particular render
@@ -3732,15 +3747,27 @@ class InternalRenderTask {
     let initPromise = null;
     if (useWorkerRendering) {
       try {
-        const offscreen = this._canvas.transferControlToOffscreen();
+        let offscreen = null;
+        let canvasId;
+        if (transferredEntry) {
+          ({ canvasId } = transferredEntry);
+        } else {
+          offscreen = this._canvas.transferControlToOffscreen();
+          canvasId = InternalRenderTask.#canvasId++;
+          InternalRenderTask.#transferredCanvases.set(this._canvas, {
+            rendererWorker: this._rendererWorker,
+            canvasId,
+          });
+        }
         const { annotationCanvases, transfers } =
           this._getAnnotationCanvasFromOpList(
             0,
             this.operatorList.argsArray.length
           );
-        const initTransfers = [offscreen, ...transfers];
+        const initTransfers = offscreen ? [offscreen, ...transfers] : transfers;
         const initParams = {
           canvas: offscreen,
+          canvasId,
           pageIndex: this._pageIndex,
           renderTaskId: this._renderTaskId,
           enableHWA: this._enableHWA,
@@ -3768,15 +3795,18 @@ class InternalRenderTask {
           _rendererWorker.messageHandler?.send("CleanupRenderTask", {
             renderTaskId: _renderTaskId,
           });
+          _rendererWorker.messageHandler?.send("ReleaseCanvas", { canvasId });
         };
       } catch (ex) {
+        // Once the canvas has been transferred it's detached, hence falling
+        // back to main-thread rendering is no longer possible.
+        if (InternalRenderTask.#transferredCanvases.has(this._canvas)) {
+          throw ex;
+        }
         warn(
           `Failed to initialize graphics in renderer worker: ${ex.message}. ` +
             "Falling back to main-thread rendering."
         );
-        // Fallback to regular rendering. Only safe for synchronous failures
-        // before transferControlToOffscreen detaches the canvas; an async
-        // rejection from sendWithPromise is awaited below and propagates.
         this._rendererWorker = null;
         useWorkerRendering = false;
       }
