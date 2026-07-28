@@ -455,7 +455,10 @@ class PartialEvaluator {
             processed.put(graphicState.objId);
           }
           try {
-            if (this._hasTransferMaps(graphicState.get("TR"))) {
+            const transferObj = graphicState.has("TR2")
+              ? graphicState.get("TR2")
+              : graphicState.get("TR");
+            if (this._hasTransferMaps(transferObj)) {
               return true;
             }
           } catch (ex) {
@@ -465,37 +468,41 @@ class PartialEvaluator {
         }
       }
 
-      const xObjects = node.get("XObject");
-      if (xObjects instanceof Dict) {
-        for (let xObject of xObjects.getRawValues()) {
-          if (xObject instanceof Ref) {
-            if (processed.has(xObject)) {
+      for (const resourceType of ["XObject", "Pattern"]) {
+        const resourceEntries = node.get(resourceType);
+        if (resourceEntries instanceof Dict) {
+          for (let entry of resourceEntries.getRawValues()) {
+            if (entry instanceof Ref) {
+              if (processed.has(entry)) {
+                continue;
+              }
+              try {
+                entry = xref.fetch(entry);
+              } catch (ex) {
+                info(
+                  `hasCanvasFilters - failed to fetch ${resourceType}: "${ex}".`
+                );
+                return true;
+              }
+            }
+            if (!(entry instanceof BaseStream)) {
               continue;
             }
-            try {
-              xObject = xref.fetch(xObject);
-            } catch (ex) {
-              info(`hasCanvasFilters - failed to fetch XObject: "${ex}".`);
-              return true;
+            if (entry.dict.objId) {
+              processed.put(entry.dict.objId);
             }
-          }
-          if (!(xObject instanceof BaseStream)) {
-            continue;
-          }
-          if (xObject.dict.objId) {
-            processed.put(xObject.dict.objId);
-          }
-          const xResources = xObject.dict.get("Resources");
-          if (!(xResources instanceof Dict)) {
-            continue;
-          }
-          if (xResources.objId && processed.has(xResources.objId)) {
-            continue;
-          }
+            const nestedResources = entry.dict.get("Resources");
+            if (!(nestedResources instanceof Dict)) {
+              continue;
+            }
+            if (nestedResources.objId && processed.has(nestedResources.objId)) {
+              continue;
+            }
 
-          nodes.push(xResources);
-          if (xResources.objId) {
-            processed.put(xResources.objId);
+            nodes.push(nestedResources);
+            if (nestedResources.objId) {
+              processed.put(nestedResources.objId);
+            }
           }
         }
       }
